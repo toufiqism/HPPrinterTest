@@ -45,11 +45,23 @@ object IppPrintHelper {
     private const val TAG = "IppPrintHelper"
 
     private const val PRINTER_IP = "10.50.102.165"
-
-    // A4 at 300 DPI
     private const val DPI = 300
-    private const val PAGE_WIDTH_PX = (8.27 * DPI).toInt()   // 2481
-    private const val PAGE_HEIGHT_PX = (11.69 * DPI).toInt() // 3507
+
+    // ── Paper sizes ─────────────────────────────────────────────────────
+    enum class IppMediaSize(
+        val ippValue: String,
+        val displayName: String,
+        val widthInches: Double,
+        val heightInches: Double
+    ) {
+        ISO_A4("iso_a4_210x297mm",  "A4",          8.27,  11.69),
+        ISO_A3("iso_a3_297x420mm",  "A3",         11.69,  16.54),
+        NA_LETTER("na_letter_8.5x11in", "Letter",   8.5,   11.0),
+        NA_LEGAL("na_legal_8.5x14in",   "Legal",    8.5,   14.0);
+
+        val widthPx: Int  get() = (widthInches * DPI).toInt()
+        val heightPx: Int get() = (heightInches * DPI).toInt()
+    }
 
     // Endpoints to try in order
     private data class Endpoint(val scheme: String, val port: Int, val path: String) {
@@ -66,7 +78,11 @@ object IppPrintHelper {
 
     // ── public API ──────────────────────────────────────────────────────
 
-    suspend fun printText(context: Context, text: String): String = withContext(Dispatchers.IO) {
+    suspend fun printText(
+        context: Context,
+        text: String,
+        mediaSize: IppMediaSize = IppMediaSize.ISO_A4
+    ): String = withContext(Dispatchers.IO) {
         try {
             // Step 1: Port scan to find which endpoint is reachable
             Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -81,8 +97,8 @@ object IppPrintHelper {
             Log.d(TAG, "✓ Using endpoint: $reachableEndpoint")
 
             // Step 2: Render content to PWG Raster
-            Log.d(TAG, "Rendering text to PWG Raster (${PAGE_WIDTH_PX}x${PAGE_HEIGHT_PX} @ ${DPI}dpi)…")
-            val pwgBytes = createPwgRaster(text)
+            Log.d(TAG, "Media size: ${mediaSize.displayName} (${mediaSize.ippValue}) → ${mediaSize.widthPx}x${mediaSize.heightPx}px")
+            val pwgBytes = createPwgRaster(text, mediaSize)
             Log.d(TAG, "PWG Raster generated: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
 
             // Step 3: Build IPP Print-Job request
@@ -94,6 +110,9 @@ object IppPrintHelper {
                     Types.requestingUserName.of("HPPrinterTest"),
                     Types.jobName.of("IPP Test Page"),
                     Types.documentFormat.of("image/pwg-raster")
+                )
+                .putJobAttributes(
+                    Types.media.of(mediaSize.ippValue)
                 )
                 .build()
 
@@ -224,11 +243,13 @@ object IppPrintHelper {
 
     // ── PWG Raster rendering ────────────────────────────────────────────
 
-    private fun createPwgRaster(text: String): ByteArray {
-        val bitmap = renderTextBitmap(text)
+    private fun createPwgRaster(text: String, mediaSize: IppMediaSize): ByteArray {
+        val w = mediaSize.widthPx
+        val h = mediaSize.heightPx
+        val bitmap = renderTextBitmap(text, w, h)
         Log.d(TAG, "Bitmap rendered: ${bitmap.width}x${bitmap.height}")
 
-        val page = object : RenderablePage(PAGE_WIDTH_PX, PAGE_HEIGHT_PX) {
+        val page = object : RenderablePage(w, h) {
             override fun render(yOffset: Int, swathHeight: Int, colorSpace: ColorSpace, byteArray: ByteArray) {
                 byteArray.fill(0xFF.toByte())
                 val endY = minOf(yOffset + swathHeight, bitmap.height)
@@ -263,8 +284,8 @@ object IppPrintHelper {
         return baos.toByteArray()
     }
 
-    private fun renderTextBitmap(text: String): Bitmap {
-        val bitmap = Bitmap.createBitmap(PAGE_WIDTH_PX, PAGE_HEIGHT_PX, Bitmap.Config.ARGB_8888)
+    private fun renderTextBitmap(text: String, widthPx: Int, heightPx: Int): Bitmap {
+        val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
 

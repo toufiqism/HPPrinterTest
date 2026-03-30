@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
 // Compose UI
 // ─────────────────────────────────────────────────────────────────────────────
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PrinterScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -49,6 +50,11 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
 
     var statusMessage by remember { mutableStateOf("Ready to print") }
     var isLoading by remember { mutableStateOf(false) }
+
+    // Paper size dropdown state
+    val mediaSizes = IppPrintHelper.IppMediaSize.entries
+    var selectedMediaSize by remember { mutableStateOf(IppPrintHelper.IppMediaSize.ISO_A4) }
+    var dropdownExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -72,13 +78,46 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ── Paper Size Dropdown ─────────────────────────────────────────
+        ExposedDropdownMenuBox(
+            expanded = dropdownExpanded,
+            onExpandedChange = { dropdownExpanded = it }
+        ) {
+            OutlinedTextField(
+                value = selectedMediaSize.displayName,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Paper Size") },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .menuAnchor()
+            )
+            ExposedDropdownMenu(
+                expanded = dropdownExpanded,
+                onDismissRequest = { dropdownExpanded = false }
+            ) {
+                mediaSizes.forEach { size ->
+                    DropdownMenuItem(
+                        text = { Text("${size.displayName}  (${size.ippValue})") },
+                        onClick = {
+                            selectedMediaSize = size
+                            dropdownExpanded = false
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         // ── Button 1 : Android Default Printing ────────────────────────
         Button(
             onClick = {
                 statusMessage = "Opening Android print dialog…"
-                printViaAndroidFramework(context)
+                printViaAndroidFramework(context, selectedMediaSize)
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -97,7 +136,8 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
                 scope.launch {
                     val result = IppPrintHelper.printText(
                         context = context,
-                        text = "Hello from HPPrinterTest!\n\nThis page was printed via IPP\nto HP DesignJet Smart Tank T858\nat 10.50.102.165."
+                        text = "Hello from HPPrinterTest!\n\nThis page was printed via IPP\nto HP DesignJet Smart Tank T858\nat 10.50.102.165.\n\nPaper: ${selectedMediaSize.displayName}",
+                        mediaSize = selectedMediaSize
                     )
                     statusMessage = result
                     isLoading = false
@@ -145,7 +185,10 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
 // Android Default Printing (uses system PrintManager)
 // ─────────────────────────────────────────────────────────────────────────────
 
-private fun printViaAndroidFramework(context: Context) {
+private fun printViaAndroidFramework(
+    context: Context,
+    mediaSize: IppPrintHelper.IppMediaSize = IppPrintHelper.IppMediaSize.ISO_A4
+) {
     val printManager = context.getSystemService(Context.PRINT_SERVICE) as PrintManager
     val jobName = "HPPrinterTest – Test Page"
 
@@ -181,7 +224,10 @@ private fun printViaAndroidFramework(context: Context) {
             }
 
             val pdfDocument = PdfDocument()
-            val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 0).create()
+            // Convert inches to points (1 inch = 72 points)
+            val pageWidthPt = (mediaSize.widthInches * 72).toInt()
+            val pageHeightPt = (mediaSize.heightInches * 72).toInt()
+            val pageInfo = PdfDocument.PageInfo.Builder(pageWidthPt, pageHeightPt, 0).create()
             val page = pdfDocument.startPage(pageInfo)
 
             val paint = android.graphics.Paint().apply {
