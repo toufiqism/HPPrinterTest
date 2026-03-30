@@ -2,15 +2,20 @@ package com.tofiq.hpprintertest
 
 import android.content.Context
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.os.Bundle
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -50,11 +55,35 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
 
     var statusMessage by remember { mutableStateOf("Ready to print") }
     var isLoading by remember { mutableStateOf(false) }
+    var selectedPdfName by remember { mutableStateOf<String?>(null) }
 
     // Paper size dropdown state
     val mediaSizes = IppPrintHelper.IppMediaSize.entries
     var selectedMediaSize by remember { mutableStateOf(IppPrintHelper.IppMediaSize.ISO_A4) }
     var dropdownExpanded by remember { mutableStateOf(false) }
+
+    // PDF picker launcher
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            // Resolve the display name of the picked file
+            selectedPdfName = resolveFileName(context, uri)
+            isLoading = true
+            statusMessage = "Printing PDF: ${selectedPdfName ?: "selected file"}…"
+            scope.launch {
+                val result = IppPrintHelper.printPdf(
+                    context = context,
+                    pdfUri = uri,
+                    mediaSize = selectedMediaSize
+                )
+                statusMessage = result
+                isLoading = false
+            }
+        } else {
+            statusMessage = "No file selected."
+        }
+    }
 
     Column(
         modifier = modifier
@@ -162,6 +191,38 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
             Text("Print via IPP (Direct)", fontSize = 16.sp)
         }
 
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ── Button 3 : Print PDF from Storage ──────────────────────────
+        Button(
+            onClick = {
+                pdfPickerLauncher.launch(arrayOf("application/pdf"))
+            },
+            enabled = !isLoading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.secondary
+            )
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = MaterialTheme.colorScheme.onSecondary,
+                    strokeWidth = 2.dp
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+            }
+            Icon(
+                imageVector = Icons.Filled.Edit,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Print PDF from Storage", fontSize = 16.sp)
+        }
+
         Spacer(modifier = Modifier.height(32.dp))
 
         // ── Status card ────────────────────────────────────────────────
@@ -178,6 +239,20 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
                 textAlign = TextAlign.Center,
             )
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Utility: resolve display name from content URI
+// ─────────────────────────────────────────────────────────────────────────────
+
+private fun resolveFileName(context: Context, uri: Uri): String? {
+    val cursor = context.contentResolver.query(uri, null, null, null, null)
+    return cursor?.use {
+        if (it.moveToFirst()) {
+            val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (nameIndex >= 0) it.getString(nameIndex) else null
+        } else null
     }
 }
 

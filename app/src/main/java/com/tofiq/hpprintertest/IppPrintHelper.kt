@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
 import android.util.Log
 import com.hp.jipp.encoding.IppInputStream
 import com.hp.jipp.encoding.IppOutputStream
@@ -22,6 +24,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -84,70 +88,128 @@ object IppPrintHelper {
         mediaSize: IppMediaSize = IppMediaSize.ISO_A4
     ): String = withContext(Dispatchers.IO) {
         try {
-            // Step 1: Port scan to find which endpoint is reachable
             Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            Log.d(TAG, "Starting IPP print job")
+            Log.d(TAG, "Starting IPP print job (text)")
             Log.d(TAG, "Printer IP: $PRINTER_IP")
 
             val reachableEndpoint = findReachableEndpoint()
-            if (reachableEndpoint == null) {
-                return@withContext "❌ Cannot reach printer at $PRINTER_IP on any port (631, 443, 80). Check Wi-Fi."
-            }
+                ?: return@withContext "❌ Cannot reach printer at $PRINTER_IP on any port (631, 443, 80). Check Wi-Fi."
 
             Log.d(TAG, "✓ Using endpoint: $reachableEndpoint")
 
-            // Step 2: Render content to PWG Raster
             Log.d(TAG, "Media size: ${mediaSize.displayName} (${mediaSize.ippValue}) → ${mediaSize.widthPx}x${mediaSize.heightPx}px")
             val pwgBytes = createPwgRaster(text, mediaSize)
             Log.d(TAG, "PWG Raster generated: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
 
-            // Step 3: Build IPP Print-Job request
-            val printerUri = reachableEndpoint.uri
-            Log.d(TAG, "Building Print-Job request for URI: $printerUri")
-
-            val request = IppPacket.printJob(printerUri)
-                .putOperationAttributes(
-                    Types.requestingUserName.of("HPPrinterTest"),
-                    Types.jobName.of("IPP Test Page"),
-                    Types.documentFormat.of("image/pwg-raster")
-                )
-                .putJobAttributes(
-                    Types.media.of(mediaSize.ippValue)
-                )
-                .build()
-
-            Log.d(TAG, "Request packet: code=0x${String.format("%04X", request.code)}, " +
-                    "requestId=${request.requestId}, groups=${request.attributeGroups.size}")
-            request.attributeGroups.forEach { group ->
-                Log.d(TAG, "  Group [${group.tag}]:")
-                group.forEach { attr ->
-                    Log.d(TAG, "    ${attr.name} = ${attr}")
-                }
-            }
-
-            // Step 4: Send to printer
-            Log.d(TAG, "Sending ${pwgBytes.size} bytes to $reachableEndpoint…")
-            val requestData = IppPacketData(request, ByteArrayInputStream(pwgBytes))
-            val response = sendData(reachableEndpoint, requestData)
-
-            // Step 5: Parse response
-            val statusCode = response.packet.code
-            Log.d(TAG, "Response status: 0x${String.format("%04X", statusCode)}")
-            response.packet.attributeGroups.forEach { group ->
-                Log.d(TAG, "  Response Group [${group.tag}]:")
-                group.forEach { attr ->
-                    Log.d(TAG, "    ${attr.name} = ${attr}")
-                }
-            }
-
-            if (statusCode in 0x0000..0x00FF) {
-                "✅ Job sent successfully! (0x${String.format("%04X", statusCode)}) via $reachableEndpoint"
-            } else {
-                "⚠️ Printer status 0x${String.format("%04X", statusCode)} — check Logcat tag '$TAG'"
-            }
+            sendPwgPrintJob(
+                endpoint = reachableEndpoint,
+                pwgBytes = pwgBytes,
+                jobName = "IPP Test Page",
+                mediaSize = mediaSize
+            )
         } catch (e: Exception) {
             Log.e(TAG, "IPP print failed", e)
             "❌ IPP error: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    /**
+     * Picks a PDF from storage (via content URI), renders it to PWG Raster,
+     * and sends it to the printer via IPP.
+     */
+    suspend fun printPdf(
+        context: Context,
+        pdfUri: Uri,
+        mediaSize: IppMediaSize = IppMediaSize.ISO_A4
+    ): String = withContext(Dispatchers.IO) {
+        try {
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            Log.d(TAG, "Starting IPP print job (PDF)")
+            Log.d(TAG, "Printer IP: $PRINTER_IP")
+            Log.d(TAG, "PDF URI: $pdfUri")
+
+            val reachableEndpoint = findReachableEndpoint()
+                ?: return@withContext "❌ Cannot reach printer at $PRINTER_IP on any port (631, 443, 80). Check Wi-Fi."
+
+            Log.d(TAG, "✓ Using endpoint: $reachableEndpoint")
+
+            // Copy content:// URI to a temp file so PdfRenderer can use a SeekableFileDescriptor
+            val tempFile = File(context.cacheDir, "print_temp.pdf")
+            context.contentResolver.openInputStream(pdfUri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return@withContext "❌ Could not read the selected PDF file."
+
+            Log.d(TAG, "Temp PDF: ${tempFile.length()} bytes")
+
+            // Render PDF pages to PWG Raster
+            val pwgBytes = renderPdfToPwg(tempFile, mediaSize)
+            Log.d(TAG, "PWG Raster from PDF: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
+
+            // Clean up temp file
+            tempFile.delete()
+
+            sendPwgPrintJob(
+                endpoint = reachableEndpoint,
+                pwgBytes = pwgBytes,
+                jobName = "PDF Print Job",
+                mediaSize = mediaSize
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "IPP PDF print failed", e)
+            "❌ IPP error: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    // ── shared send helper ──────────────────────────────────────────────
+
+    private fun sendPwgPrintJob(
+        endpoint: Endpoint,
+        pwgBytes: ByteArray,
+        jobName: String,
+        mediaSize: IppMediaSize
+    ): String {
+        val printerUri = endpoint.uri
+        Log.d(TAG, "Building Print-Job request for URI: $printerUri")
+
+        val request = IppPacket.printJob(printerUri)
+            .putOperationAttributes(
+                Types.requestingUserName.of("HPPrinterTest"),
+                Types.jobName.of(jobName),
+                Types.documentFormat.of("image/pwg-raster")
+            )
+            .putJobAttributes(
+                Types.media.of(mediaSize.ippValue)
+            )
+            .build()
+
+        Log.d(TAG, "Request packet: code=0x${String.format("%04X", request.code)}, " +
+                "requestId=${request.requestId}, groups=${request.attributeGroups.size}")
+        request.attributeGroups.forEach { group ->
+            Log.d(TAG, "  Group [${group.tag}]:")
+            group.forEach { attr ->
+                Log.d(TAG, "    ${attr.name} = ${attr}")
+            }
+        }
+
+        Log.d(TAG, "Sending ${pwgBytes.size} bytes to $endpoint…")
+        val requestData = IppPacketData(request, ByteArrayInputStream(pwgBytes))
+        val response = sendData(endpoint, requestData)
+
+        val statusCode = response.packet.code
+        Log.d(TAG, "Response status: 0x${String.format("%04X", statusCode)}")
+        response.packet.attributeGroups.forEach { group ->
+            Log.d(TAG, "  Response Group [${group.tag}]:")
+            group.forEach { attr ->
+                Log.d(TAG, "    ${attr.name} = ${attr}")
+            }
+        }
+
+        return if (statusCode in 0x0000..0x00FF) {
+            "✅ Job sent successfully! (0x${String.format("%04X", statusCode)}) via $endpoint"
+        } else {
+            "⚠️ Printer status 0x${String.format("%04X", statusCode)} — check Logcat tag '$TAG'"
         }
     }
 
@@ -249,7 +311,70 @@ object IppPrintHelper {
         val bitmap = renderTextBitmap(text, w, h)
         Log.d(TAG, "Bitmap rendered: ${bitmap.width}x${bitmap.height}")
 
-        val page = object : RenderablePage(w, h) {
+        val pages = listOf(bitmapToRenderablePage(bitmap, w, h))
+        val pwgBytes = pagesToPwg(pages)
+        bitmap.recycle()
+        return pwgBytes
+    }
+
+    /**
+     * Renders every page of a PDF file into a single multi-page PWG Raster stream.
+     */
+    private fun renderPdfToPwg(pdfFile: File, mediaSize: IppMediaSize): ByteArray {
+        val w = mediaSize.widthPx
+        val h = mediaSize.heightPx
+
+        val fd = android.os.ParcelFileDescriptor.open(pdfFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = PdfRenderer(fd)
+        Log.d(TAG, "PDF has ${renderer.pageCount} page(s)")
+
+        val bitmaps = mutableListOf<Bitmap>()
+        val pages = mutableListOf<RenderablePage>()
+
+        for (i in 0 until renderer.pageCount) {
+            val pdfPage = renderer.openPage(i)
+
+            // Render onto a bitmap matching the target paper size
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+
+            // Scale PDF page to fit entirely within the target area
+            val scaleX = w.toFloat() / pdfPage.width
+            val scaleY = h.toFloat() / pdfPage.height
+            val scale = minOf(scaleX, scaleY)
+            val offsetX = (w - pdfPage.width * scale) / 2f
+            val offsetY = (h - pdfPage.height * scale) / 2f
+
+            canvas.save()
+            canvas.translate(offsetX, offsetY)
+            canvas.scale(scale, scale)
+
+            // PdfRenderer.Page.render uses the canvas transform
+            pdfPage.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+            canvas.restore()
+
+            pdfPage.close()
+            Log.d(TAG, "Rendered PDF page $i → ${bitmap.width}x${bitmap.height}px")
+
+            bitmaps.add(bitmap)
+            pages.add(bitmapToRenderablePage(bitmap, w, h))
+        }
+
+        renderer.close()
+        fd.close()
+
+        val pwgBytes = pagesToPwg(pages)
+
+        bitmaps.forEach { it.recycle() }
+        return pwgBytes
+    }
+
+    /**
+     * Wraps a Bitmap into a [RenderablePage] for PWG Raster encoding.
+     */
+    private fun bitmapToRenderablePage(bitmap: Bitmap, w: Int, h: Int): RenderablePage {
+        return object : RenderablePage(w, h) {
             override fun render(yOffset: Int, swathHeight: Int, colorSpace: ColorSpace, byteArray: ByteArray) {
                 byteArray.fill(0xFF.toByte())
                 val endY = minOf(yOffset + swathHeight, bitmap.height)
@@ -267,10 +392,15 @@ object IppPrintHelper {
                 }
             }
         }
+    }
 
+    /**
+     * Encodes a list of [RenderablePage]s into PWG Raster bytes.
+     */
+    private fun pagesToPwg(pages: List<RenderablePage>): ByteArray {
         val doc = object : RenderableDocument() {
             override val dpi: Int get() = DPI
-            override fun iterator(): Iterator<RenderablePage> = listOf(page).iterator()
+            override fun iterator(): Iterator<RenderablePage> = pages.iterator()
         }
 
         val pwgSettings = PwgSettings(output = OutputSettings(colorSpace = ColorSpace.Rgb))
@@ -278,8 +408,6 @@ object IppPrintHelper {
         PwgWriter(baos, pwgSettings).use { writer ->
             writer.write(doc)
         }
-
-        bitmap.recycle()
         Log.d(TAG, "PWG Raster encoding complete: ${baos.size()} bytes")
         return baos.toByteArray()
     }
