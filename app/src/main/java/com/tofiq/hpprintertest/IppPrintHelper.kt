@@ -48,8 +48,16 @@ object IppPrintHelper {
 
     private const val TAG = "IppPrintHelper"
 
-    private const val PRINTER_IP = "10.50.102.165"
+    private var PRINTER_IP = "10.50.102.235"
     private const val DPI = 300
+
+    /**
+     * Updates the printer IP address dynamically
+     */
+    fun updatePrinterIp(newIp: String) {
+        PRINTER_IP = newIp
+        Log.d(TAG, "Printer IP updated to: $PRINTER_IP")
+    }
 
     // ── Paper sizes ─────────────────────────────────────────────────────
     enum class IppMediaSize(
@@ -63,8 +71,16 @@ object IppPrintHelper {
         NA_LETTER("na_letter_8.5x11in", "Letter",   8.5,   11.0),
         NA_LEGAL("na_legal_8.5x14in",   "Legal",    8.5,   14.0);
 
-        val widthPx: Int  get() = (widthInches * DPI).toInt()
-        val heightPx: Int get() = (heightInches * DPI).toInt()
+        fun getWidthPx(isLandscape: Boolean): Int = 
+            if (isLandscape) (heightInches * DPI).toInt() else (widthInches * DPI).toInt()
+        
+        fun getHeightPx(isLandscape: Boolean): Int = 
+            if (isLandscape) (widthInches * DPI).toInt() else (heightInches * DPI).toInt()
+    }
+
+    enum class Orientation(val displayName: String) {
+        PORTRAIT("Portrait"),
+        LANDSCAPE("Landscape")
     }
 
     // Endpoints to try in order
@@ -85,7 +101,8 @@ object IppPrintHelper {
     suspend fun printText(
         context: Context,
         text: String,
-        mediaSize: IppMediaSize = IppMediaSize.ISO_A4
+        mediaSize: IppMediaSize = IppMediaSize.ISO_A4,
+        orientation: Orientation = Orientation.PORTRAIT
     ): String = withContext(Dispatchers.IO) {
         try {
             Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -97,15 +114,19 @@ object IppPrintHelper {
 
             Log.d(TAG, "✓ Using endpoint: $reachableEndpoint")
 
-            Log.d(TAG, "Media size: ${mediaSize.displayName} (${mediaSize.ippValue}) → ${mediaSize.widthPx}x${mediaSize.heightPx}px")
-            val pwgBytes = createPwgRaster(text, mediaSize)
+            val isLandscape = orientation == Orientation.LANDSCAPE
+            val w = mediaSize.getWidthPx(isLandscape)
+            val h = mediaSize.getHeightPx(isLandscape)
+            Log.d(TAG, "Media size: ${mediaSize.displayName} (${mediaSize.ippValue}) ${orientation.displayName} → ${w}x${h}px")
+            val pwgBytes = createPwgRaster(text, w, h)
             Log.d(TAG, "PWG Raster generated: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
 
             sendPwgPrintJob(
                 endpoint = reachableEndpoint,
                 pwgBytes = pwgBytes,
                 jobName = "IPP Test Page",
-                mediaSize = mediaSize
+                mediaSize = mediaSize,
+                orientation = orientation
             )
         } catch (e: Exception) {
             Log.e(TAG, "IPP print failed", e)
@@ -120,7 +141,8 @@ object IppPrintHelper {
     suspend fun printPdf(
         context: Context,
         pdfUri: Uri,
-        mediaSize: IppMediaSize = IppMediaSize.ISO_A4
+        mediaSize: IppMediaSize = IppMediaSize.ISO_A4,
+        orientation: Orientation = Orientation.PORTRAIT
     ): String = withContext(Dispatchers.IO) {
         try {
             Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -144,7 +166,8 @@ object IppPrintHelper {
             Log.d(TAG, "Temp PDF: ${tempFile.length()} bytes")
 
             // Render PDF pages to PWG Raster
-            val pwgBytes = renderPdfToPwg(tempFile, mediaSize)
+            val isLandscape = orientation == Orientation.LANDSCAPE
+            val pwgBytes = renderPdfToPwg(tempFile, mediaSize, isLandscape)
             Log.d(TAG, "PWG Raster from PDF: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
 
             // Clean up temp file
@@ -154,10 +177,66 @@ object IppPrintHelper {
                 endpoint = reachableEndpoint,
                 pwgBytes = pwgBytes,
                 jobName = "PDF Print Job",
-                mediaSize = mediaSize
+                mediaSize = mediaSize,
+                orientation = orientation
             )
         } catch (e: Exception) {
             Log.e(TAG, "IPP PDF print failed", e)
+            "❌ IPP error: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    /**
+     * Picks an image from storage (via content URI), renders it to PWG Raster,
+     * and sends it to the printer via IPP.
+     */
+    suspend fun printImage(
+        context: Context,
+        imageUri: Uri,
+        mediaSize: IppMediaSize = IppMediaSize.ISO_A4,
+        orientation: Orientation = Orientation.PORTRAIT
+    ): String = withContext(Dispatchers.IO) {
+        try {
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            Log.d(TAG, "Starting IPP print job (Image)")
+            Log.d(TAG, "Printer IP: $PRINTER_IP")
+            Log.d(TAG, "Image URI: $imageUri")
+
+            val reachableEndpoint = findReachableEndpoint()
+                ?: return@withContext "❌ Cannot reach printer at $PRINTER_IP on any port (631, 443, 80). Check Wi-Fi."
+
+            Log.d(TAG, "✓ Using endpoint: $reachableEndpoint")
+
+            // Load image from URI
+            val bitmap = context.contentResolver.openInputStream(imageUri)?.use { input ->
+                android.graphics.BitmapFactory.decodeStream(input)
+            } ?: return@withContext "❌ Could not read the selected image file."
+
+            Log.d(TAG, "Image loaded: ${bitmap.width}x${bitmap.height}px")
+
+            // Scale image to fit paper size while maintaining aspect ratio
+            val isLandscape = orientation == Orientation.LANDSCAPE
+            val scaledBitmap = scaleImageToFit(bitmap, mediaSize, isLandscape)
+            bitmap.recycle()
+
+            Log.d(TAG, "Image scaled to: ${scaledBitmap.width}x${scaledBitmap.height}px")
+
+            // Convert to PWG Raster
+            val pages = listOf(bitmapToRenderablePage(scaledBitmap, scaledBitmap.width, scaledBitmap.height))
+            val pwgBytes = pagesToPwg(pages)
+            scaledBitmap.recycle()
+
+            Log.d(TAG, "PWG Raster from Image: ${pwgBytes.size} bytes (${pwgBytes.size / 1024} KB)")
+
+            sendPwgPrintJob(
+                endpoint = reachableEndpoint,
+                pwgBytes = pwgBytes,
+                jobName = "Image Print Job",
+                mediaSize = mediaSize,
+                orientation = orientation
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "IPP Image print failed", e)
             "❌ IPP error: ${e.javaClass.simpleName}: ${e.message}"
         }
     }
@@ -168,10 +247,16 @@ object IppPrintHelper {
         endpoint: Endpoint,
         pwgBytes: ByteArray,
         jobName: String,
-        mediaSize: IppMediaSize
+        mediaSize: IppMediaSize,
+        orientation: Orientation
     ): String {
         val printerUri = endpoint.uri
         Log.d(TAG, "Building Print-Job request for URI: $printerUri")
+
+        val orientationValue = when (orientation) {
+            Orientation.PORTRAIT -> 3  // portrait
+            Orientation.LANDSCAPE -> 4 // landscape
+        }
 
         val request = IppPacket.printJob(printerUri)
             .putOperationAttributes(
@@ -180,7 +265,8 @@ object IppPrintHelper {
                 Types.documentFormat.of("image/pwg-raster")
             )
             .putJobAttributes(
-                Types.media.of(mediaSize.ippValue)
+                Types.media.of(mediaSize.ippValue),
+                Types.orientationRequested.of(orientationValue)
             )
             .build()
 
@@ -305,9 +391,7 @@ object IppPrintHelper {
 
     // ── PWG Raster rendering ────────────────────────────────────────────
 
-    private fun createPwgRaster(text: String, mediaSize: IppMediaSize): ByteArray {
-        val w = mediaSize.widthPx
-        val h = mediaSize.heightPx
+    private fun createPwgRaster(text: String, w: Int, h: Int): ByteArray {
         val bitmap = renderTextBitmap(text, w, h)
         Log.d(TAG, "Bitmap rendered: ${bitmap.width}x${bitmap.height}")
 
@@ -320,9 +404,9 @@ object IppPrintHelper {
     /**
      * Renders every page of a PDF file into a single multi-page PWG Raster stream.
      */
-    private fun renderPdfToPwg(pdfFile: File, mediaSize: IppMediaSize): ByteArray {
-        val w = mediaSize.widthPx
-        val h = mediaSize.heightPx
+    private fun renderPdfToPwg(pdfFile: File, mediaSize: IppMediaSize, isLandscape: Boolean): ByteArray {
+        val w = mediaSize.getWidthPx(isLandscape)
+        val h = mediaSize.getHeightPx(isLandscape)
 
         val fd = android.os.ParcelFileDescriptor.open(pdfFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = PdfRenderer(fd)
@@ -430,5 +514,36 @@ object IppPrintHelper {
             y += 72f
         }
         return bitmap
+    }
+
+    /**
+     * Scales an image to fit within the target paper size while maintaining aspect ratio.
+     * Centers the image on a white background.
+     */
+    private fun scaleImageToFit(sourceBitmap: Bitmap, mediaSize: IppMediaSize, isLandscape: Boolean): Bitmap {
+        val targetWidth = mediaSize.getWidthPx(isLandscape)
+        val targetHeight = mediaSize.getHeightPx(isLandscape)
+
+        // Calculate scale to fit within target dimensions
+        val scaleX = targetWidth.toFloat() / sourceBitmap.width
+        val scaleY = targetHeight.toFloat() / sourceBitmap.height
+        val scale = minOf(scaleX, scaleY)
+
+        val scaledWidth = (sourceBitmap.width * scale).toInt()
+        val scaledHeight = (sourceBitmap.height * scale).toInt()
+
+        // Create target bitmap with white background
+        val targetBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(targetBitmap)
+        canvas.drawColor(Color.WHITE)
+
+        // Scale and center the image
+        val scaledBitmap = Bitmap.createScaledBitmap(sourceBitmap, scaledWidth, scaledHeight, true)
+        val left = (targetWidth - scaledWidth) / 2f
+        val top = (targetHeight - scaledHeight) / 2f
+        canvas.drawBitmap(scaledBitmap, left, top, null)
+        scaledBitmap.recycle()
+
+        return targetBitmap
     }
 }

@@ -15,6 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -53,21 +54,35 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    // SharedPreferences for IP address
+    val sharedPrefs = remember { context.getSharedPreferences("printer_prefs", Context.MODE_PRIVATE) }
+    var ipAddress by remember { mutableStateOf(sharedPrefs.getString("printer_ip", "10.50.102.165") ?: "10.50.102.165") }
+
+    // Initialize IppPrintHelper with saved IP address
+    LaunchedEffect(Unit) {
+        IppPrintHelper.updatePrinterIp(ipAddress)
+    }
+
     var statusMessage by remember { mutableStateOf("Ready to print") }
     var isLoading by remember { mutableStateOf(false) }
     var selectedPdfName by remember { mutableStateOf<String?>(null) }
+    var selectedImageName by remember { mutableStateOf<String?>(null) }
 
     // Paper size dropdown state
     val mediaSizes = IppPrintHelper.IppMediaSize.entries
     var selectedMediaSize by remember { mutableStateOf(IppPrintHelper.IppMediaSize.ISO_A4) }
     var dropdownExpanded by remember { mutableStateOf(false) }
 
+    // Orientation dropdown state
+    val orientations = IppPrintHelper.Orientation.entries
+    var selectedOrientation by remember { mutableStateOf(IppPrintHelper.Orientation.PORTRAIT) }
+    var orientationDropdownExpanded by remember { mutableStateOf(false) }
+
     // PDF picker launcher
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            // Resolve the display name of the picked file
             selectedPdfName = resolveFileName(context, uri)
             isLoading = true
             statusMessage = "Printing PDF: ${selectedPdfName ?: "selected file"}…"
@@ -75,13 +90,37 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
                 val result = IppPrintHelper.printPdf(
                     context = context,
                     pdfUri = uri,
-                    mediaSize = selectedMediaSize
+                    mediaSize = selectedMediaSize,
+                    orientation = selectedOrientation
                 )
                 statusMessage = result
                 isLoading = false
             }
         } else {
             statusMessage = "No file selected."
+        }
+    }
+
+    // Image picker launcher
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            selectedImageName = resolveFileName(context, uri)
+            isLoading = true
+            statusMessage = "Printing Image: ${selectedImageName ?: "selected file"}…"
+            scope.launch {
+                val result = IppPrintHelper.printImage(
+                    context = context,
+                    imageUri = uri,
+                    mediaSize = selectedMediaSize,
+                    orientation = selectedOrientation
+                )
+                statusMessage = result
+                isLoading = false
+            }
+        } else {
+            statusMessage = "No image selected."
         }
     }
 
@@ -101,10 +140,28 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "HP DesignJet Smart Tank T858\n10.50.102.165",
+            text = "HP DesignJet Smart Tank T858",
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ── IP Address Input ────────────────────────────────────────────
+        OutlinedTextField(
+            value = ipAddress,
+            onValueChange = { newIp ->
+                ipAddress = newIp
+                // Save to SharedPreferences
+                sharedPrefs.edit().putString("printer_ip", newIp).apply()
+                // Update IppPrintHelper
+                IppPrintHelper.updatePrinterIp(newIp)
+            },
+            label = { Text("Printer IP Address") },
+            placeholder = { Text("10.50.102.165") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
         )
 
         Spacer(modifier = Modifier.height(24.dp))
@@ -140,6 +197,39 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
             }
         }
 
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ── Orientation Dropdown ────────────────────────────────────────
+        ExposedDropdownMenuBox(
+            expanded = orientationDropdownExpanded,
+            onExpandedChange = { orientationDropdownExpanded = it }
+        ) {
+            OutlinedTextField(
+                value = selectedOrientation.displayName,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Orientation") },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = orientationDropdownExpanded) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .menuAnchor()
+            )
+            ExposedDropdownMenu(
+                expanded = orientationDropdownExpanded,
+                onDismissRequest = { orientationDropdownExpanded = false }
+            ) {
+                orientations.forEach { orientation ->
+                    DropdownMenuItem(
+                        text = { Text(orientation.displayName) },
+                        onClick = {
+                            selectedOrientation = orientation
+                            orientationDropdownExpanded = false
+                        }
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
 
         // ── Button 1 : Android Default Printing ────────────────────────
@@ -165,8 +255,9 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
                 scope.launch {
                     val result = IppPrintHelper.printText(
                         context = context,
-                        text = "Hello from HPPrinterTest!\n\nThis page was printed via IPP\nto HP DesignJet Smart Tank T858\nat 10.50.102.165.\n\nPaper: ${selectedMediaSize.displayName}",
-                        mediaSize = selectedMediaSize
+                        text = "Hello from HPPrinterTest!\n\nThis page was printed via IPP\nto HP DesignJet Smart Tank T858\nat $ipAddress.\n\nPaper: ${selectedMediaSize.displayName}\nOrientation: ${selectedOrientation.displayName}",
+                        mediaSize = selectedMediaSize,
+                        orientation = selectedOrientation
                     )
                     statusMessage = result
                     isLoading = false
@@ -221,6 +312,38 @@ fun PrinterScreen(modifier: Modifier = Modifier) {
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text("Print PDF from Storage", fontSize = 16.sp)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ── Button 4 : Print Image from Storage ────────────────────────
+        Button(
+            onClick = {
+                imagePickerLauncher.launch(arrayOf("image/*"))
+            },
+            enabled = !isLoading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary
+            )
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    strokeWidth = 2.dp
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+            }
+            Icon(
+                imageVector = Icons.Filled.Add,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Print Image from Storage", fontSize = 16.sp)
         }
 
         Spacer(modifier = Modifier.height(32.dp))
